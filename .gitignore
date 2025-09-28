@@ -1,0 +1,7 @@
+*.pkl
+script/dnn_best_model/
+script/dnn_save_path/
+reviews-info
+local_test_splitByUser
+local_train_splitByUser
+item-info

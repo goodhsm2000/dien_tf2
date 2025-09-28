@@ -1692,15 +1692,65 @@ def dynamic_rnn(cell, inputs, att_scores=None, sequence_length=None, initial_sta
 
     inputs_tm = nest.pack_sequence_as(structure=inputs, flat_sequence=flat_input)
 
-    # --- att_scores: normalize to time-major [T, B, ...] ---
+    # --- inputs time dimension 먼저 확보 ---
+    # flat_input 은 이미 [T,B,...] 로 변환되어 있음
+    time_steps = tf.shape(flat_input[0])[0]  # T
+
+    # --- Robust att_scores normalization ---
+    # 목표: batch-major 입력([B, T], [B, T, ...], [B, 1, T, ...] 등)을
+    #       time-major 스칼라 게이트 [T, B] 로 변환
     att_scores = tf.convert_to_tensor(att_scores)
 
-    # 먼저 inputs를 time-major로 바꿨으므로, att_scores도 time-major로 맞춤
     if time_major:
-        att_tm = att_scores  # [T,B,...]라고 가정
+        # time-major로 이미 들어왔다면 그대로 사용
+        att_tm = att_scores
     else:
-        # 보편적으로 [B,T,...]로 들어온 걸 [T,B,...]로
-        att_tm = _transpose_batch_time(att_scores)  # -> [T,B,...]
+        s = tf.shape(att_scores)     # 동적 shape
+        r = tf.rank(att_scores)      # rank
+
+        def _handle_rank2():
+            # [B,T] -> [T,B]
+            return _transpose_batch_time(att_scores)
+
+        def _handle_rankge3():
+            # batch 차원(B)만 남기고 나머지 차원 product로 평탄화 → [B, prod]
+            tail = tf.reshape(att_scores, [s[0], -1])       # [B, prod(s[1:])]
+            prod_tail = tf.shape(tail)[1]
+
+            # prod 가 time_steps의 배수인지 체크
+            with tf.control_dependencies([
+                tf.debugging.assert_equal(
+                    tf.math.floormod(prod_tail, time_steps), 0,
+                    message="att_scores tail product must be multiple of time_steps"
+                )
+            ]):
+                c = prod_tail // time_steps                  # 채널 수 C (보통 1)
+
+            # [B, T, C] 로 복원하고 C==1이면 squeeze, 아니면 첫 채널 사용
+            att_bt3 = tf.reshape(tail, [s[0], time_steps, c])  # [B,T,C]
+            att_bt = tf.cond(
+                tf.equal(c, 1),
+                lambda: tf.squeeze(att_bt3, axis=-1),          # [B,T]
+                lambda: att_bt3[:, :, 0]                       # [B,T]
+            )
+            return _transpose_batch_time(att_bt)               # [T,B]
+
+        att_tm = tf.case(
+            [(tf.equal(r, 2), _handle_rank2)],
+            default=_handle_rankge3
+        )
+
+    att_steps = tf.shape(att_tm)[0]
+    with tf.control_dependencies([
+        tf.debugging.assert_equal(
+            time_steps, att_steps,
+            message="dynamic_rnn: inputs T and att_scores T must match"
+        )
+    ]):
+        # control dep을 걸어서 그래프가 실제로 assert를 실행하도록 만듭니다.
+        time_steps = tf.identity(time_steps)
+        att_tm     = tf.identity(att_tm)
+
 
     # 이제 [T,B] 뒤의 모든 꼬리 축들을 하나로 합쳐 [T,B,Aflat]로 만든다 (rank>=3인 경우)
     rank_tm = tf.rank(att_tm)
